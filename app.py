@@ -238,3 +238,15 @@ async def kcd_debug(
             "error": "kcd_debug_exception",
             "trace": traceback.format_exc()
         }
+@app.get("/_debug_kcd_env")
+def debug_kcd_env():
+    # 앞뒤 공백을 제거한 버전과 원본 길이를 모두 보여줌
+    raw = KCD_API_KEY or ""
+    trimmed = raw.strip()
+    return {
+        "has_key": bool(raw),
+        "len_raw": len(raw),
+        "len_trimmed": len(trimmed),
+        "starts_with": trimmed[:5],
+        "ends_with": trimmed[-5:]
+    }
