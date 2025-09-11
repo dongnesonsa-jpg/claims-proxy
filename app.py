@@ -68,15 +68,25 @@ async def lawtext(id: str):
 # ─────────────────────────────────────────────────────────
 # KCD(질병명/코드) — 공공데이터포털 API (XML/JSON 혼재 대응)
 # ─────────────────────────────────────────────────────────
+import xmltodict
+import traceback
+from fastapi import Query
+
 KCD_API_KEY = os.getenv("KCD_API_KEY", "")  # 반드시 Decoding(원문) 키 사용
 
-# 서비스마다 문서가 조금씩 달라 후보 엔드포인트를 모두 시도
+# 서비스 문서가 케이스마다 달라 후보 엔드포인트를 모두 시도
 KCD_BASES = [
     "https://apis.data.go.kr/B551182/diseaseInfoService/getDissNameCodeList",
     "https://apis.data.go.kr/B551182/diseaseInfoService1/getDissNameCodeList",
     "https://apis.data.go.kr/B551182/diseaseInfoService/getDissNameCdList",
     "https://apis.data.go.kr/B551182/diseaseInfoService1/getDissNameCdList",
 ]
+
+# 공통 헤더: 일부 공공 API는 UA/Accept 없으면 거부하거나 TLS 협상 실패를 일으킴
+KCD_COMMON_HEADERS = {
+    "User-Agent": "claims-proxy/1.0",
+    "Accept": "application/json, text/plain, */*",
+}
 
 def _looks_like_json(text: str) -> bool:
     t = text.lstrip()
@@ -107,7 +117,7 @@ def debug_kcd_env():
         "ends_with": trimmed[-5:],
     }
 
-# KCD 원문 디버그(첫 1500자만 노출)
+# KCD 원문 디버그(첫 1500자만 노출) — httpx 옵션 강화 (TLS/리다이렉트/헤더)
 @app.get("/kcd_debug")
 async def kcd_debug(
     disease: str = Query(..., description="질병명 예: 요추골절"),
@@ -123,14 +133,27 @@ async def kcd_debug(
             "_type": "json",             # JSON 우선 요청
         }
         tried = []
-        async with httpx.AsyncClient(timeout=25) as cx:
+        async with httpx.AsyncClient(
+            timeout=25,
+            verify=True,
+            follow_redirects=True,
+            headers=KCD_COMMON_HEADERS,
+        ) as cx:
             for base in KCD_BASES:
                 r = await cx.get(base, params=params)
-                tried.append({"url": str(r.url), "status": r.status_code, "ct": r.headers.get("content-type")})
+                tried.append({
+                    "url": str(r.url),
+                    "status": r.status_code,
+                    "ct": r.headers.get("content-type"),
+                })
                 if r.status_code == 200:
                     return {
                         "ok": True,
-                        "chosen": {"url": str(r.url), "status": r.status_code, "ct": r.headers.get("content-type")},
+                        "chosen": {
+                            "url": str(r.url),
+                            "status": r.status_code,
+                            "ct": r.headers.get("content-type"),
+                        },
                         "tried": tried,
                         "text_first_1500": r.text[:1500],
                     }
@@ -138,7 +161,7 @@ async def kcd_debug(
     except Exception:
         return {"ok": False, "error": "kcd_debug_exception", "trace": traceback.format_exc()}
 
-# KCD 정규화 응답
+# KCD 정규화 응답 — httpx 옵션 강화 + JSON 우선, XML 보조
 @app.get("/kcd")
 async def kcd_search(
     disease: str = Query(..., description="질병명칭 예: 요추골절, 추간판탈출증"),
@@ -154,26 +177,42 @@ async def kcd_search(
         "_type": "json",
     }
     tried = []
-    async with httpx.AsyncClient(timeout=25) as cx:
+    async with httpx.AsyncClient(
+        timeout=25,
+        verify=True,
+        follow_redirects=True,
+        headers=KCD_COMMON_HEADERS,
+    ) as cx:
         for base in KCD_BASES:
             r = await cx.get(base, params=params)
-            tried.append({"url": str(r.url), "status": r.status_code, "ct": r.headers.get("content-type")})
+            tried.append({
+                "url": str(r.url),
+                "status": r.status_code,
+                "ct": r.headers.get("content-type"),
+            })
             if r.status_code != 200:
                 continue
 
             text = r.text
 
             # 1) JSON 파싱
-            if "application/json" in (r.headers.get("content-type", "")) or _looks_like_json(text):
+            if "application/json" in (r.headers.get("content-type", "") or "") or _looks_like_json(text):
                 try:
                     js = r.json()
                     items = js.get("response", {}).get("body", {}).get("items", {}).get("item", [])
                     results = _normalize_kcd_items(items)
-                    payload = {"query": disease, "page": page, "size": size, "results": results, "used": str(r.url)}
+                    payload = {
+                        "query": disease,
+                        "page": page,
+                        "size": size,
+                        "results": results,
+                        "used": str(r.url),
+                    }
                     if raw == 1:
                         payload["raw"] = js
                     return payload
                 except Exception:
+                    # JSON 구조가 다르면 XML 파싱으로 이어서 시도
                     pass
 
             # 2) XML 파싱
@@ -183,7 +222,13 @@ async def kcd_search(
                 items = (body.get("items") or {}).get("item")
                 results = _normalize_kcd_items(items)
                 if results:
-                    payload = {"query": disease, "page": page, "size": size, "results": results, "used": str(r.url)}
+                    payload = {
+                        "query": disease,
+                        "page": page,
+                        "size": size,
+                        "results": results,
+                        "used": str(r.url),
+                    }
                     if raw == 1:
                         payload["raw"] = parsed
                     return payload
