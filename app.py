@@ -197,11 +197,10 @@ async def kcd_debug(
     async with httpx.AsyncClient(timeout=25) as cx:
         r = await cx.get(base, params=params)
 
-    # 원문 1500자만 잘라서 반환 (너무 길면 화면이 무거우니)
+    # 원문 그대로 반환 (JSON 파싱 시도 안 함)
     return {
         "status": r.status_code,
-        "requested_url": base,
-        "sent_params": params,
-        "content_type": r.headers.get("content-type"),
-        "text_first_1500": r.text[:1500]
+        "url": r.url.__str__(),
+        "headers": dict(r.headers),
+        "text": r.text[:1500]  # 원문 앞 1500자만
     }
