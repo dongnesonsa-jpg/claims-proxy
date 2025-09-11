@@ -204,3 +204,37 @@ async def kcd_debug(
         "headers": dict(r.headers),
         "text": r.text[:1500]  # 원문 앞 1500자만
     }
+import traceback
+
+@app.get("/kcd_debug")
+async def kcd_debug(
+    disease: str = Query(..., description="질병명 예: 요추골절"),
+    page: int = 1,
+    size: int = 10
+):
+    try:
+        base = "https://apis.data.go.kr/B551182/diseaseInfoService1/getDissNameCodeList"
+        params = {
+            "serviceKey": KCD_API_KEY,  # 반드시 Decoding(원문) 키
+            "diseaseNm": disease,
+            "pageNo": page,
+            "numOfRows": size,
+            "_type": "json"
+        }
+        async with httpx.AsyncClient(timeout=25) as cx:
+            r = await cx.get(base, params=params)
+        # 예외 없이 여기까지 왔다면, 원문을 잘라서 그대로 돌려준다
+        return {
+            "ok": True,
+            "status": r.status_code,
+            "url": str(r.url),
+            "content_type": r.headers.get("content-type"),
+            "text_first_1500": r.text[:1500]
+        }
+    except Exception:
+        # 어떤 예외가 났는지 그대로 돌려준다 (500 안 나고 JSON으로 받기 위함)
+        return {
+            "ok": False,
+            "error": "kcd_debug_exception",
+            "trace": traceback.format_exc()
+        }
