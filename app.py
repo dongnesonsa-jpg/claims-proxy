@@ -179,3 +179,29 @@ async def icd11(q: str, limit: int = 8):
         r = await cx.get(ICD11_BASE, params=params)
         r.raise_for_status()
         return r.json()
+# --- KCD 원문 디버그용: 파싱 없이 그대로 보여주기 ---
+@app.get("/kcd_debug")
+async def kcd_debug(
+    disease: str = Query(..., description="질병명 예: 요추골절"),
+    page: int = 1,
+    size: int = 10
+):
+    base = "https://apis.data.go.kr/B551182/diseaseInfoService1/getDissNameCodeList"
+    params = {
+        "serviceKey": KCD_API_KEY,  # 반드시 Decoding 키
+        "diseaseNm": disease,
+        "pageNo": page,
+        "numOfRows": size,
+        "_type": "json"
+    }
+    async with httpx.AsyncClient(timeout=25) as cx:
+        r = await cx.get(base, params=params)
+
+    # 원문 1500자만 잘라서 반환 (너무 길면 화면이 무거우니)
+    return {
+        "status": r.status_code,
+        "requested_url": base,
+        "sent_params": params,
+        "content_type": r.headers.get("content-type"),
+        "text_first_1500": r.text[:1500]
+    }
