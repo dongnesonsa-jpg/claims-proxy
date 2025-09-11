@@ -1,13 +1,13 @@
-# app.py — 판례/법령(국가법령정보) + KCD(질병명/코드) 프록시
-import os
-import httpx
-import xmltodict
-import traceback
+# app.py — 손해사정 도우미 프록시 (국가법령정보 + KCD)
 from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
+import httpx
+import os
+import traceback
+import xmltodict
 
 # ─────────────────────────────────────────────────────────
-# 기본 설정
+# 기본 FastAPI 세팅
 # ─────────────────────────────────────────────────────────
 app = FastAPI(title="Claims Assistant Proxy")
 app.add_middleware(
@@ -15,21 +15,25 @@ app.add_middleware(
     allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]
 )
 
+# 헬스체크/웜업용
+@app.get("/")
+def health():
+    return {"ok": True}
+
 # ─────────────────────────────────────────────────────────
-# 국가법령정보(판례/법령) — DRF (원본 http, 우리 프록시는 https로 감싸줌)
+# 국가법령정보 (DRF) — 판례/법령
 # ─────────────────────────────────────────────────────────
-LAW_OC   = os.getenv("LAW_OC", "")              # 국가법령정보 기관코드(OC)
-LAW_BASE = "http://www.law.go.kr/DRF"
+LAW_OC = os.getenv("LAW_OC", "")           # 국가법령정보 기관코드(OC)
+LAW_BASE = "http://www.law.go.kr/DRF"      # 원본은 http (우리가 https로 감싸서 제공)
 
 # 판례 목록
 @app.get("/cases")
 async def cases(query: str, page: int = 1, display: int = 5, only_supreme: bool = True):
     params = {
-        "OC": LAW_OC,
-        "target": "prec", "type": "JSON",
+        "OC": LAW_OC, "target": "prec", "type": "JSON",
         "search": "2", "query": query, "sort": "ddes",
         "page": str(page), "display": str(display),
-        "prncYd": "20160101~20251231",
+        "prncYd": "20160101~20251231"
     }
     if only_supreme:
         params["org"] = "400201"  # 대법원
@@ -48,11 +52,8 @@ async def case_body(id: str):
 # 법령 목록
 @app.get("/laws")
 async def laws(query: str, page: int = 1, display: int = 5):
-    params = {
-        "OC": LAW_OC, "target": "law", "type": "JSON",
-        "search": "1", "query": query,
-        "page": str(page), "display": str(display),
-    }
+    params = {"OC": LAW_OC, "target": "law", "type": "JSON",
+              "search": "1", "query": query, "page": str(page), "display": str(display)}
     async with httpx.AsyncClient(timeout=15) as cx:
         r = await cx.get(f"{LAW_BASE}/lawSearch.do", params=params)
         return r.json()
@@ -66,23 +67,20 @@ async def lawtext(id: str):
         return r.json()
 
 # ─────────────────────────────────────────────────────────
-# KCD(질병명/코드) — 공공데이터포털 API (XML/JSON 혼재 대응, HTTPS 실패시 HTTP 폴백)
+# KCD(질병명/코드) — 공공데이터포털
+#  - HTTPS에서 TLS 핸드셰이크 깨지는 환경 대비: HTTP 우선 → 실패 시 HTTPS
+#  - 응답은 대부분 XML이므로 XML 파싱을 기본으로 처리 (JSON은 있으면 처리)
 # ─────────────────────────────────────────────────────────
-import xmltodict
-import traceback
-from fastapi import Query
-
 KCD_API_KEY = os.getenv("KCD_API_KEY", "")  # 반드시 Decoding(원문) 키 사용
 
-# 먼저 HTTP를 시도(HTTPS에서 TLS 핸드셰이크가 깨지는 환경 회피)
+# HTTP 우선(일부 환경에서 TLS 핸드셰이크 에러 방지), 필요시 HTTPS도 시도
 KCD_BASES = [
-    # HTTP 먼저
+    # HTTP
     "http://apis.data.go.kr/B551182/diseaseInfoService/getDissNameCodeList",
     "http://apis.data.go.kr/B551182/diseaseInfoService1/getDissNameCodeList",
     "http://apis.data.go.kr/B551182/diseaseInfoService/getDissNameCdList",
     "http://apis.data.go.kr/B551182/diseaseInfoService1/getDissNameCdList",
-
-    # 그래도 안 되면 HTTPS도 시도
+    # HTTPS (마지막에 시도)
     "https://apis.data.go.kr/B551182/diseaseInfoService/getDissNameCodeList",
     "https://apis.data.go.kr/B551182/diseaseInfoService1/getDissNameCodeList",
     "https://apis.data.go.kr/B551182/diseaseInfoService/getDissNameCdList",
@@ -99,6 +97,7 @@ def _looks_like_json(text: str) -> bool:
     return t.startswith("{") or t.startswith("[")
 
 def _normalize_kcd_items(items):
+    """응답에서 공통 필드만 추출해 표준화"""
     if isinstance(items, dict):
         items = [items]
     out = []
@@ -110,7 +109,7 @@ def _normalize_kcd_items(items):
         })
     return out
 
-# 환경변수 확인(보안상 일부만 노출)
+# 환경변수 확인용(보안상 앞/뒤 5자리 정도만 보여줌)
 @app.get("/_debug_kcd_env")
 def debug_kcd_env():
     raw = KCD_API_KEY or ""
@@ -123,37 +122,31 @@ def debug_kcd_env():
         "ends_with": trimmed[-5:],
     }
 
-# KCD 원문 디버그(첫 1500자만 노출)
+# KCD 원문 확인(디버그) — 첫 1500자만 노출
 @app.get("/kcd_debug")
 async def kcd_debug(
     disease: str = Query(..., description="질병명 예: 요추골절"),
     page: int = 1,
     size: int = 10,
-    _force_http: int = 0,   # 1로 주면 http만 강제 테스트
+    _force_http: int = 0,   # 1 → HTTP만 강제
 ):
-    """
-    HTTPS가 TLS에서 깨지는 환경을 대비해:
-      - 기본은 HTTP 우선 → 실패 시 HTTPS도 시도
-      - _force_http=1 로 주면 HTTP 엔드포인트만 강제로 사용(디버깅용)
-    """
     try:
         params = {
-            "serviceKey": KCD_API_KEY,   # Decoding 키
+            "serviceKey": KCD_API_KEY,    # Decoding 키
             "diseaseNm": disease,
             "pageNo": page,
             "numOfRows": size,
-            "_type": "json",             # JSON 우선 요청
+            "_type": "json",              # JSON 요청(무시될 수 있음)
         }
         tried = []
 
-        # 선택적으로 http 전용 리스트 구성
         bases = KCD_BASES
         if _force_http == 1:
             bases = [u for u in KCD_BASES if u.startswith("http://")]
 
         async with httpx.AsyncClient(
             timeout=25,
-            verify=False,                 # HTTPS에서 TLS 깨지는 환경 회피 (데이터 공개 API라 허용)
+            verify=False,                 # HTTPS TLS 이슈 회피(공개 데이터라 허용)
             follow_redirects=True,
             headers=KCD_COMMON_HEADERS,
         ) as cx:
@@ -191,15 +184,15 @@ async def kcd_search(
     disease: str = Query(..., description="질병명칭 예: 요추골절, 추간판탈출증"),
     page: int = 1,
     size: int = 10,
-    raw: int = 0,          # raw=1 이면 원문도 포함 반환
-    _force_http: int = 0,  # 1로 주면 http만 강제 테스트
+    raw: int = 0,          # 1 → 원문도 포함
+    _force_http: int = 0,  # 1 → HTTP만 강제
 ):
     params = {
         "serviceKey": KCD_API_KEY,
         "diseaseNm": disease,
         "pageNo": page,
         "numOfRows": size,
-        "_type": "json",
+        "_type": "json",   # 지원하면 JSON, 보통은 XML
     }
     tried = []
 
@@ -209,7 +202,7 @@ async def kcd_search(
 
     async with httpx.AsyncClient(
         timeout=25,
-        verify=False,                 # HTTPS TLS 문제 회피
+        verify=False,                 # HTTPS TLS 이슈 회피
         follow_redirects=True,
         headers=KCD_COMMON_HEADERS,
     ) as cx:
@@ -226,7 +219,7 @@ async def kcd_search(
 
                 text = r.text
 
-                # 1) JSON 파싱
+                # 1) JSON 시도
                 if "application/json" in (r.headers.get("content-type", "") or "") or _looks_like_json(text):
                     try:
                         js = r.json()
@@ -245,30 +238,26 @@ async def kcd_search(
                     except Exception:
                         pass
 
-                # 2) XML 파싱
+                # 2) XML 파싱 (기본)
                 try:
                     parsed = xmltodict.parse(text)
                     body = (parsed.get("response") or {}).get("body") or {}
-                    items = (body.get("items") or {}).get("item")
+                    items = (body.get("items") or {}).get("item", [])
                     results = _normalize_kcd_items(items)
-                    if results:
-                        payload = {
-                            "query": disease,
-                            "page": page,
-                            "size": size,
-                            "results": results,
-                            "used": str(r.url),
-                        }
-                        if raw == 1:
-                            payload["raw"] = parsed
-                        return payload
-                except Exception:
-                    pass
+                    payload = {
+                        "query": disease,
+                        "page": page,
+                        "size": size,
+                        "results": results,
+                        "used": str(r.url),
+                    }
+                    if raw == 1:
+                        payload["raw"] = parsed
+                    return payload
+                except Exception as e:
+                    tried.append({"url": str(r.url), "xml_error": str(e)})
             except Exception as e:
-                tried.append({
-                    "url": f"{base}?... (exception)",
-                    "error": str(e),
-                })
+                tried.append({"url": base, "error": str(e)})
 
     return {
         "error": "kcd_fetch_failed",
