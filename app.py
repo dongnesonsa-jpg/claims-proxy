@@ -1,6 +1,7 @@
 # app.py — 손해사정 도우미 프록시 (국가법령정보 + KCD)
 from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
+from urllib.parse import quote_plus
 import httpx
 import os
 import traceback
@@ -68,12 +69,22 @@ async def lawtext(id: str):
 
 # ─────────────────────────────────────────────────────────
 # KCD(질병명/코드) — 공공데이터포털
-#  - HTTPS에서 TLS 핸드셰이크 깨지는 환경 대비: HTTP 우선 → 실패 시 HTTPS
-#  - 응답은 대부분 XML이므로 XML 파싱을 기본으로 처리 (JSON은 있으면 처리)
+#  - Decoding 키만 넣어도 자동으로 Encoding하여 호출
+#  - HTTPS TLS 이슈 대비: HTTP 우선 → 실패 시 HTTPS도 시도
+#  - 응답은 대부분 XML이므로 XML 파싱을 기본으로 처리 (JSON 오면 그대로)
 # ─────────────────────────────────────────────────────────
-KCD_API_KEY = os.getenv("KCD_API_KEY", "")  # 반드시 Decoding(원문) 키 사용
 
-# HTTP 우선(일부 환경에서 TLS 핸드셰이크 에러 방지), 필요시 HTTPS도 시도
+# (환경변수) Decoding 키가 보통 들어옴. 인코딩된 키가 별도로 있으면 우선 사용.
+KCD_API_KEY_RAW = os.getenv("KCD_API_KEY", "")       # Decoding(평문) 키
+KCD_API_KEY_ENC = os.getenv("KCD_API_KEY_ENC", "")   # Encoding(퍼센트 인코딩) 키
+
+def get_kcd_service_key() -> str:
+    """Encoding 키가 있으면 그대로, 없으면 Decoding 키를 URL 인코딩해서 사용"""
+    if KCD_API_KEY_ENC.strip():
+        return KCD_API_KEY_ENC.strip()
+    return quote_plus(KCD_API_KEY_RAW.strip()) if KCD_API_KEY_RAW else ""
+
+# HTTP 우선(일부 환경 TLS 핸드셰이크 에러 회피), 필요시 HTTPS도 시도
 KCD_BASES = [
     # HTTP
     "http://apis.data.go.kr/B551182/diseaseInfoService/getDissNameCodeList",
@@ -109,10 +120,10 @@ def _normalize_kcd_items(items):
         })
     return out
 
-# 환경변수 확인용(보안상 앞/뒤 5자리 정도만 보여줌)
+# 환경변수 확인용(보안상 앞/뒤 5자리 정도만 노출)
 @app.get("/_debug_kcd_env")
 def debug_kcd_env():
-    raw = KCD_API_KEY or ""
+    raw = KCD_API_KEY_RAW or ""
     trimmed = raw.strip()
     return {
         "has_key": bool(raw),
@@ -120,6 +131,7 @@ def debug_kcd_env():
         "len_trimmed": len(trimmed),
         "starts_with": trimmed[:5],
         "ends_with": trimmed[-5:],
+        "has_enc_key": bool(KCD_API_KEY_ENC.strip())
     }
 
 # KCD 원문 확인(디버그) — 첫 1500자만 노출
@@ -132,11 +144,11 @@ async def kcd_debug(
 ):
     try:
         params = {
-            "serviceKey": KCD_API_KEY,    # Decoding 키
+            "serviceKey": get_kcd_service_key(),  # ✅ 자동 인코딩된 키 사용
             "diseaseNm": disease,
             "pageNo": page,
             "numOfRows": size,
-            "_type": "json",              # JSON 요청(무시될 수 있음)
+            "_type": "json",                      # JSON 요청(무시될 수 있음)
         }
         tried = []
 
@@ -188,7 +200,7 @@ async def kcd_search(
     _force_http: int = 0,  # 1 → HTTP만 강제
 ):
     params = {
-        "serviceKey": KCD_API_KEY,
+        "serviceKey": get_kcd_service_key(),  # ✅ 자동 인코딩된 키 사용
         "diseaseNm": disease,
         "pageNo": page,
         "numOfRows": size,
@@ -261,56 +273,6 @@ async def kcd_search(
 
     return {
         "error": "kcd_fetch_failed",
-        "hint": "serviceKey(Decoding)/엔드포인트/응답형식 확인 필요",
+        "hint": "serviceKey(Encoding)/엔드포인트/응답형식 확인 필요",
         "tried": tried[:8],
-    }
-# --- KCD 검색 (공공데이터포털 질병정보 API) ---
-import httpx, os, xmltodict
-from fastapi import Query
-
-KCD_API_KEY = os.getenv("KCD_API_KEY", "")
-
-@app.get("/kcd")
-async def kcd_search(
-    disease: str = Query(..., description="질병명칭 예: 요추골절, 추간판탈출증"),
-    page: int = 1,
-    size: int = 10
-):
-    """
-    KCD 질병명칭/코드 조회 (공공데이터 XML → JSON 변환)
-    """
-    base = "https://apis.data.go.kr/B551182/diseaseInfoService1/getDissNameCodeList"
-    params = {
-        "serviceKey": KCD_API_KEY,   # 반드시 Encoding 키
-        "diseaseNm": disease,
-        "pageNo": page,
-        "numOfRows": size
-    }
-
-    async with httpx.AsyncClient(timeout=20) as cx:
-        r = await cx.get(base, params=params)
-        r.raise_for_status()
-        parsed = xmltodict.parse(r.text)
-
-    # 정규화 (코드/명칭 중심으로 가공)
-    results = []
-    try:
-        items = parsed["response"]["body"]["items"]["item"]
-        if isinstance(items, dict):
-            items = [items]
-        for it in items:
-            results.append({
-                "kcdCode": it.get("sickCd") or it.get("kcdCd") or it.get("code"),
-                "diseaseName": it.get("sickNm") or it.get("kcdNm") or it.get("name"),
-                "engName": it.get("engNm"),
-            })
-    except Exception:
-        pass
-
-    return {
-        "query": disease,
-        "page": page,
-        "size": size,
-        "results": results,
-        "raw": parsed  # 필요 없으면 제거 가능
     }
