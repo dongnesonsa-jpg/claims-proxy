@@ -62,3 +62,53 @@ async def icd11(q: str, limit: int = 8):
     async with httpx.AsyncClient(timeout=20, headers=headers) as cx:
         r = await cx.get(ICD11_BASE, params=params)
         return r.json()
+import os, json
+import httpx, xmltodict
+from fastapi import Query
+
+KCD_API_KEY = os.environ.get("KCD_API_KEY", "")
+
+@app.get("/kcd")
+async def kcd_search(
+    disease: str = Query(..., description="질병명칭 예: 요추골절, 추간판탈출증"),
+    page: int = 1,
+    size: int = 10
+):
+    """
+    KCD 질병명칭/코드 조회 (공공데이터 XML → JSON 변환)
+    문서: /B551182/diseaseInfoService1/getDissNameCodeList
+    """
+    base = "https://apis.data.go.kr/B551182/diseaseInfoService1/getDissNameCodeList"
+    params = {
+        "serviceKey": KCD_API_KEY,   # 반드시 Decoding 키
+        "diseaseNm": disease,
+        "pageNo": page,
+        "numOfRows": size
+    }
+    async with httpx.AsyncClient(timeout=20) as cx:
+        r = await cx.get(base, params=params)
+        r.raise_for_status()
+        parsed = xmltodict.parse(r.text)
+
+    # 정규화 (코드/명칭 위주)
+    results = []
+    try:
+        items = parsed["response"]["body"]["items"]["item"]
+        if isinstance(items, dict):
+            items = [items]
+        for it in items:
+            results.append({
+                "kcdCode": it.get("sickCd") or it.get("kcdCd") or it.get("code"),
+                "diseaseName": it.get("sickNm") or it.get("kcdNm") or it.get("name"),
+                "engName": it.get("engNm"),
+            })
+    except Exception:
+        pass
+
+    return {
+        "query": disease,
+        "page": page,
+        "size": size,
+        "results": results,
+        "raw": parsed  # 문제시 참고용. 필요 없으면 제거 가능
+    }
