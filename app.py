@@ -76,12 +76,17 @@ async def lawtext(id: str):
 # ─────────────────────────────────────────────
 # KCD (질병명/코드) — 공공데이터포털
 # ─────────────────────────────────────────────
+import re, xmltodict, httpx
+from urllib.parse import quote_plus
+from fastapi import Query, HTTPException
+
 KCD_KEY_DECODED = (os.getenv("KCD_API_KEY") or "").strip()
 KCD_KEY_ENCODED = (os.getenv("KCD_API_KEY_ENC") or "").strip()
 
 if not (KCD_KEY_DECODED or KCD_KEY_ENCODED):
     raise RuntimeError("KCD keys not set. Render 환경변수에 KCD_API_KEY 또는 KCD_API_KEY_ENC 넣으세요.")
 
+# 키 후보(원본/URL-encoded/ENC 환경변수) 순서대로 시도
 TRIAL_KEYS = []
 if KCD_KEY_DECODED:
     TRIAL_KEYS.append(("decoded_env", KCD_KEY_DECODED))
@@ -89,11 +94,12 @@ if KCD_KEY_DECODED:
 if KCD_KEY_ENCODED:
     TRIAL_KEYS.append(("encoded_env", KCD_KEY_ENCODED))
 
-KCD_PRIMARY = "https://apis.data.go.kr/B551182/diseaseInfoService/getDissNameCodeList"
-KCD_FALLBACKS = [
+# 엔드포인트 우선순위: service1(공식 문서 권장) → service → CdList 보조
+KCD_ENDPOINTS = [
     "https://apis.data.go.kr/B551182/diseaseInfoService1/getDissNameCodeList",
-    "https://apis.data.go.kr/B551182/diseaseInfoService/getDissNameCdList",
+    "https://apis.data.go.kr/B551182/diseaseInfoService/getDissNameCodeList",
     "https://apis.data.go.kr/B551182/diseaseInfoService1/getDissNameCdList",
+    "https://apis.data.go.kr/B551182/diseaseInfoService/getDissNameCdList",
 ]
 
 def _looks_like_json(text: str) -> bool:
@@ -113,7 +119,14 @@ def _normalize_kcd_items(items):
     return out
 
 def _is_kcd_code(s: str) -> bool:
+    # 예: S32.0, M51.2 등 (알파벳+숫자 형식 간단 패턴)
     return bool(re.match(r"^[A-Z]\d{2}(\.\d)?$", s.strip().upper()))
+
+def _param_attempts(query_text: str):
+    """문자열이 코드면 diseaseCd만, 아니면 diseaseNm → sickNm 순서 시도"""
+    if _is_kcd_code(query_text):
+        return [{"diseaseCd": query_text.upper()}]
+    return [{"diseaseNm": query_text}, {"sickNm": query_text}]
 
 @app.get("/_debug_kcd_env")
 def debug_kcd_env():
@@ -126,65 +139,62 @@ async def kcd_debug(disease: str = Query(...), page: int = 1, size: int = 5):
     tried = []
     cx = app.state.httpx
     for kname, key in TRIAL_KEYS:
-        for base in [KCD_PRIMARY] + KCD_FALLBACKS:
-            params = {"serviceKey": key, "ServiceKey": key,
-                      "pageNo": page, "numOfRows": size, "_type": "json"}
-            if _is_kcd_code(disease):
-                params["diseaseCd"] = disease.upper()
-            else:
-                params["diseaseNm"] = disease
-            try:
-                r = await cx.get(base, params=params)
-                text = r.text
-                if r.status_code != 200:
-                    tried.append({"url": str(r.url), "status": r.status_code, "note": "http_not_200"})
-                    continue
-                if _looks_like_json(text):
-                    js = r.json()
-                    items = js.get("response", {}).get("body", {}).get("items", {}).get("item")
-                    if items:
-                        return {"ok": True, "chosen": base, "key_kind": kname, "json_first": text[:500]}
-                    tried.append({"url": str(r.url), "note": "json_no_items"})
-                else:
-                    parsed = xmltodict.parse(text)
-                    body = (parsed.get("response") or {}).get("body") or {}
-                    items = (body.get("items") or {}).get("item")
-                    if items:
-                        return {"ok": True, "chosen": base, "key_kind": kname, "xml_first": text[:500]}
-                    cmm = (parsed.get("OpenAPI_ServiceResponse") or {}).get("cmmMsgHeader") or {}
-                    if cmm:
-                        tried.append({"url": str(r.url), "errMsg": cmm.get("errMsg")})
-            except Exception as e:
-                tried.append({"url": base, "exception": str(e)})
-    return {"ok": False, "error": "kcd_debug_failed", "tried": tried}
+        for base in KCD_ENDPOINTS:
+            for p in _param_attempts(disease):
+                params = {"serviceKey": key, "ServiceKey": key, "pageNo": page, "numOfRows": size, "_type": "json", **p}
+                try:
+                    r = await cx.get(base, params=params)
+                    text = r.text
+                    rec = {"url": str(r.url), "status": r.status_code, "key_kind": kname, "param": list(p.keys())[0]}
+                    if r.status_code != 200:
+                        tried.append({**rec, "note": "http_not_200"})
+                        continue
+                    if _looks_like_json(text):
+                        js = r.json()
+                        items = js.get("response", {}).get("body", {}).get("items", {}).get("item")
+                        if items:
+                            return {"ok": True, "chosen": base, "key_kind": kname, "param": list(p.keys())[0], "json_first": text[:600]}
+                        tried.append({**rec, "note": "json_no_items"})
+                    else:
+                        parsed = xmltodict.parse(text)
+                        body = (parsed.get("response") or {}).get("body") or {}
+                        items = (body.get("items") or {}).get("item")
+                        if items:
+                            return {"ok": True, "chosen": base, "key_kind": kname, "param": list(p.keys())[0], "xml_first": text[:600]}
+                        cmm = (parsed.get("OpenAPI_ServiceResponse") or {}).get("cmmMsgHeader") or {}
+                        tried.append({**rec, "errMsg": cmm.get("errMsg"), "returnReasonCode": cmm.get("returnReasonCode")})
+                except Exception as e:
+                    tried.append({"url": f"{base}?...", "key_kind": kname, "param": list(p.keys())[0], "exception": str(e)})
+    return {"ok": False, "error": "kcd_debug_failed", "tried": tried[:12]}
 
 @app.get("/kcd")
 async def kcd_search(disease: str = Query(...), page: int = 1, size: int = 10, raw: int = 0):
     cx = app.state.httpx
     for kname, key in TRIAL_KEYS:
-        for base in [KCD_PRIMARY] + KCD_FALLBACKS:
-            params = {"serviceKey": key, "ServiceKey": key,
-                      "pageNo": page, "numOfRows": size, "_type": "json"}
-            if _is_kcd_code(disease):
-                params["diseaseCd"] = disease.upper()
-            else:
-                params["diseaseNm"] = disease
-            try:
-                r = await cx.get(base, params=params)
-                text = r.text
-                if r.status_code != 200:
+        for base in KCD_ENDPOINTS:
+            for p in _param_attempts(disease):
+                params = {"serviceKey": key, "ServiceKey": key, "pageNo": page, "numOfRows": size, "_type": "json", **p}
+                try:
+                    r = await cx.get(base, params=params)
+                    text = r.text
+                    if r.status_code != 200:
+                        continue
+                    if _looks_like_json(text):
+                        js = r.json()
+                        items = js.get("response", {}).get("body", {}).get("items", {}).get("item")
+                        if items:
+                            payload = {"query": disease, "page": page, "size": size, "results": _normalize_kcd_items(items), "used_url": str(r.url), "param": list(p.keys())[0]}
+                            if raw == 1:
+                                payload["raw"] = js
+                            return payload
+                    else:
+                        parsed = xmltodict.parse(text)
+                        items = (parsed.get("response") or {}).get("body", {}).get("items", {}).get("item")
+                        if items:
+                            payload = {"query": disease, "page": page, "size": size, "results": _normalize_kcd_items(items), "used_url": str(r.url), "param": list(p.keys())[0]}
+                            if raw == 1:
+                                payload["raw"] = parsed
+                            return payload
+                except Exception:
                     continue
-                if _looks_like_json(text):
-                    js = r.json()
-                    items = js.get("response", {}).get("body", {}).get("items", {}).get("item")
-                    if items:
-                        return {"query": disease, "results": _normalize_kcd_items(items), "used_url": str(r.url)}
-                else:
-                    parsed = xmltodict.parse(text)
-                    items = (parsed.get("response") or {}).get("body", {}).get("items") or {}
-                    items = items.get("item")
-                    if items:
-                        return {"query": disease, "results": _normalize_kcd_items(items), "used_url": str(r.url)}
-            except Exception:
-                continue
-    raise HTTPException(502, "KCD fetch failed — check key or params.")
+    raise HTTPException(502, "KCD fetch failed — check key/params/endpoints.")
