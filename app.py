@@ -106,7 +106,7 @@ async def kcd_search(
     KCD 질병명칭/코드 조회 (REST JSON)
     문서: /B551182/diseaseInfoService1/getDissNameCodeList
     """
-    base = "https://apis.data.go.kr/B551182/diseaseInfoService1/getDissNameCodeList"
+    base = "https://apis.data.go.kr/B551182/diseaseInfoService/getDissNameCodeList"
     params = {
         "serviceKey": KCD_API_KEY,   # 반드시 Decoding 키(원본)
         "diseaseNm": disease,
@@ -186,7 +186,7 @@ async def kcd_debug(
     page: int = 1,
     size: int = 10
 ):
-    base = "https://apis.data.go.kr/B551182/diseaseInfoService1/getDissNameCodeList"
+   base = "https://apis.data.go.kr/B551182/diseaseInfoService/getDissNameCodeList"
     params = {
         "serviceKey": KCD_API_KEY,  # 반드시 Decoding 키
         "diseaseNm": disease,
