@@ -1,17 +1,16 @@
 # app.py — 손해사정 도우미 프록시 (국가법령정보 + KCD)
-import os, json, re, time
+import os, re, time
 from fastapi import FastAPI, Query, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
 import httpx, xmltodict
 from urllib.parse import quote_plus
 from contextlib import asynccontextmanager
 
 # ─────────────────────────────────────────────
-# 기본 FastAPI + 전역 httpx 클라이언트
+# FastAPI + 전역 httpx 클라이언트
 # ─────────────────────────────────────────────
 KCD_COMMON_HEADERS = {
-    "User-Agent": "claims-proxy/1.2",
+    "User-Agent": "claims-proxy/1.3",
     "Accept": "application/json, text/plain, */*",
 }
 
@@ -39,8 +38,8 @@ def health():
 # ─────────────────────────────────────────────
 # 국가법령정보 (DRF) — 판례/법령
 # ─────────────────────────────────────────────
-LAW_OC = os.getenv("LAW_OC", "")  # Render 환경변수에 넣어야 함
-LAW_BASE = "https://www.law.go.kr/DRF"  # http 대신 https 고정
+LAW_OC = os.getenv("LAW_OC", "")
+LAW_BASE = "https://www.law.go.kr/DRF"
 
 @app.get("/cases")
 async def cases(query: str, page: int = 1, display: int = 5, only_supreme: bool = True):
@@ -51,7 +50,7 @@ async def cases(query: str, page: int = 1, display: int = 5, only_supreme: bool 
         "prncYd": "20160101~20251231"
     }
     if only_supreme:
-        params["org"] = "400201"  # 대법원
+        params["org"] = "400201"
     r = await app.state.httpx.get(f"{LAW_BASE}/lawSearch.do", params=params)
     return r.json()
 
@@ -75,7 +74,7 @@ async def lawtext(id: str):
     return r.json()
 
 # ─────────────────────────────────────────────
-# KCD(질병명/코드) — 공공데이터포털
+# KCD (질병명/코드) — 공공데이터포털
 # ─────────────────────────────────────────────
 KCD_KEY_DECODED = (os.getenv("KCD_API_KEY") or "").strip()
 KCD_KEY_ENCODED = (os.getenv("KCD_API_KEY_ENC") or "").strip()
@@ -128,11 +127,8 @@ async def kcd_debug(disease: str = Query(...), page: int = 1, size: int = 5):
     cx = app.state.httpx
     for kname, key in TRIAL_KEYS:
         for base in [KCD_PRIMARY] + KCD_FALLBACKS:
-            params = {
-                "serviceKey": key,
-                "pageNo": page, "numOfRows": size,
-                "_type": "json",
-            }
+            params = {"serviceKey": key, "ServiceKey": key,
+                      "pageNo": page, "numOfRows": size, "_type": "json"}
             if _is_kcd_code(disease):
                 params["diseaseCd"] = disease.upper()
             else:
@@ -156,7 +152,8 @@ async def kcd_debug(disease: str = Query(...), page: int = 1, size: int = 5):
                     if items:
                         return {"ok": True, "chosen": base, "key_kind": kname, "xml_first": text[:500]}
                     cmm = (parsed.get("OpenAPI_ServiceResponse") or {}).get("cmmMsgHeader") or {}
-                    tried.append({"url": str(r.url), "errMsg": cmm.get("errMsg")})
+                    if cmm:
+                        tried.append({"url": str(r.url), "errMsg": cmm.get("errMsg")})
             except Exception as e:
                 tried.append({"url": base, "exception": str(e)})
     return {"ok": False, "error": "kcd_debug_failed", "tried": tried}
@@ -166,7 +163,8 @@ async def kcd_search(disease: str = Query(...), page: int = 1, size: int = 10, r
     cx = app.state.httpx
     for kname, key in TRIAL_KEYS:
         for base in [KCD_PRIMARY] + KCD_FALLBACKS:
-            params = {"serviceKey": key, "pageNo": page, "numOfRows": size, "_type": "json"}
+            params = {"serviceKey": key, "ServiceKey": key,
+                      "pageNo": page, "numOfRows": size, "_type": "json"}
             if _is_kcd_code(disease):
                 params["diseaseCd"] = disease.upper()
             else:
@@ -183,7 +181,8 @@ async def kcd_search(disease: str = Query(...), page: int = 1, size: int = 10, r
                         return {"query": disease, "results": _normalize_kcd_items(items), "used_url": str(r.url)}
                 else:
                     parsed = xmltodict.parse(text)
-                    items = (parsed.get("response") or {}).get("body", {}).get("items", {}).get("item")
+                    items = (parsed.get("response") or {}).get("body", {}).get("items") or {}
+                    items = items.get("item")
                     if items:
                         return {"query": disease, "results": _normalize_kcd_items(items), "used_url": str(r.url)}
             except Exception:
