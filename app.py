@@ -74,9 +74,9 @@ async def lawtext(id: str):
     return r.json()
 
 # ─────────────────────────────────────────────
-# KCD (질병명/코드) — 공공데이터포털
+# KCD (질병명/코드) — 공공데이터포털 (HIRA 질병정보서비스)
 # ─────────────────────────────────────────────
-import re, xmltodict, httpx
+import re, xmltodict
 from urllib.parse import quote_plus
 from fastapi import Query, HTTPException
 
@@ -94,12 +94,10 @@ if KCD_KEY_DECODED:
 if KCD_KEY_ENCODED:
     TRIAL_KEYS.append(("encoded_env", KCD_KEY_ENCODED))
 
-# 엔드포인트 우선순위: service1(공식 문서 권장) → service → CdList 보조
+# 엔드포인트 (문서/사례상 service1 우선)
 KCD_ENDPOINTS = [
     "https://apis.data.go.kr/B551182/diseaseInfoService1/getDissNameCodeList",
     "https://apis.data.go.kr/B551182/diseaseInfoService/getDissNameCodeList",
-    "https://apis.data.go.kr/B551182/diseaseInfoService1/getDissNameCdList",
-    "https://apis.data.go.kr/B551182/diseaseInfoService/getDissNameCdList",
 ]
 
 def _looks_like_json(text: str) -> bool:
@@ -112,6 +110,7 @@ def _normalize_kcd_items(items):
     out = []
     for it in (items or []):
         out.append({
+            # 응답 필드에 따라 매핑
             "kcdCode": it.get("sickCd") or it.get("kcdCd") or it.get("code"),
             "diseaseName": it.get("sickNm") or it.get("kcdNm") or it.get("name"),
             "engName": it.get("engNm"),
@@ -119,14 +118,29 @@ def _normalize_kcd_items(items):
     return out
 
 def _is_kcd_code(s: str) -> bool:
-    # 예: S32.0, M51.2 등 (알파벳+숫자 형식 간단 패턴)
     return bool(re.match(r"^[A-Z]\d{2}(\.\d)?$", s.strip().upper()))
 
-def _param_attempts(query_text: str):
-    """문자열이 코드면 diseaseCd만, 아니면 diseaseNm → sickNm 순서 시도"""
-    if _is_kcd_code(query_text):
-        return [{"diseaseCd": query_text.upper()}]
-    return [{"diseaseNm": query_text}, {"sickNm": query_text}]
+def _attempt_param_sets(query_text: str, page: int, size: int):
+    """
+    문서/사례에 맞춘 파라미터 조합 자동 시도:
+    - diseaseType: SICK_NM / SICK_CD
+    - sickType: 1
+    - medTp: 1 (의과) → 2 (한방) 폴백
+    """
+    is_code = _is_kcd_code(query_text)
+    types = ["SICK_CD"] if is_code else ["SICK_NM"]
+    med_types = [1, 2]  # 의과→한방 순서
+    for diseaseType in types:
+        for medTp in med_types:
+            yield {
+                "searchText": query_text,
+                "diseaseType": diseaseType,
+                "sickType": 1,
+                "medTp": medTp,
+                "pageNo": page,
+                "numOfRows": size,
+                "_type": "json",
+            }
 
 @app.get("/_debug_kcd_env")
 def debug_kcd_env():
@@ -140,12 +154,16 @@ async def kcd_debug(disease: str = Query(...), page: int = 1, size: int = 5):
     cx = app.state.httpx
     for kname, key in TRIAL_KEYS:
         for base in KCD_ENDPOINTS:
-            for p in _param_attempts(disease):
-                params = {"serviceKey": key, "ServiceKey": key, "pageNo": page, "numOfRows": size, "_type": "json", **p}
+            for p in _attempt_param_sets(disease, page, size):
+                params = {
+                    "serviceKey": key, "ServiceKey": key,  # 대소문자 양쪽
+                    **p
+                }
                 try:
                     r = await cx.get(base, params=params)
                     text = r.text
-                    rec = {"url": str(r.url), "status": r.status_code, "key_kind": kname, "param": list(p.keys())[0]}
+                    rec = {"url": str(r.url), "status": r.status_code, "key_kind": kname,
+                           "diseaseType": p["diseaseType"], "medTp": p["medTp"]}
                     if r.status_code != 200:
                         tried.append({**rec, "note": "http_not_200"})
                         continue
@@ -153,18 +171,22 @@ async def kcd_debug(disease: str = Query(...), page: int = 1, size: int = 5):
                         js = r.json()
                         items = js.get("response", {}).get("body", {}).get("items", {}).get("item")
                         if items:
-                            return {"ok": True, "chosen": base, "key_kind": kname, "param": list(p.keys())[0], "json_first": text[:600]}
+                            return {"ok": True, "chosen": base, "key_kind": kname,
+                                    "params": {"diseaseType": p["diseaseType"], "medTp": p["medTp"]},
+                                    "json_first": text[:600]}
                         tried.append({**rec, "note": "json_no_items"})
                     else:
                         parsed = xmltodict.parse(text)
                         body = (parsed.get("response") or {}).get("body") or {}
                         items = (body.get("items") or {}).get("item")
                         if items:
-                            return {"ok": True, "chosen": base, "key_kind": kname, "param": list(p.keys())[0], "xml_first": text[:600]}
+                            return {"ok": True, "chosen": base, "key_kind": kname,
+                                    "params": {"diseaseType": p["diseaseType"], "medTp": p["medTp"]},
+                                    "xml_first": text[:600]}
                         cmm = (parsed.get("OpenAPI_ServiceResponse") or {}).get("cmmMsgHeader") or {}
                         tried.append({**rec, "errMsg": cmm.get("errMsg"), "returnReasonCode": cmm.get("returnReasonCode")})
                 except Exception as e:
-                    tried.append({"url": f"{base}?...", "key_kind": kname, "param": list(p.keys())[0], "exception": str(e)})
+                    tried.append({**rec, "exception": str(e)})
     return {"ok": False, "error": "kcd_debug_failed", "tried": tried[:12]}
 
 @app.get("/kcd")
@@ -172,8 +194,8 @@ async def kcd_search(disease: str = Query(...), page: int = 1, size: int = 10, r
     cx = app.state.httpx
     for kname, key in TRIAL_KEYS:
         for base in KCD_ENDPOINTS:
-            for p in _param_attempts(disease):
-                params = {"serviceKey": key, "ServiceKey": key, "pageNo": page, "numOfRows": size, "_type": "json", **p}
+            for p in _attempt_param_sets(disease, page, size):
+                params = {"serviceKey": key, "ServiceKey": key, **p}
                 try:
                     r = await cx.get(base, params=params)
                     text = r.text
@@ -183,7 +205,8 @@ async def kcd_search(disease: str = Query(...), page: int = 1, size: int = 10, r
                         js = r.json()
                         items = js.get("response", {}).get("body", {}).get("items", {}).get("item")
                         if items:
-                            payload = {"query": disease, "page": page, "size": size, "results": _normalize_kcd_items(items), "used_url": str(r.url), "param": list(p.keys())[0]}
+                            payload = {"query": disease, "results": _normalize_kcd_items(items),
+                                       "used_url": str(r.url), "params": {"diseaseType": p["diseaseType"], "medTp": p["medTp"]}}
                             if raw == 1:
                                 payload["raw"] = js
                             return payload
@@ -191,7 +214,8 @@ async def kcd_search(disease: str = Query(...), page: int = 1, size: int = 10, r
                         parsed = xmltodict.parse(text)
                         items = (parsed.get("response") or {}).get("body", {}).get("items", {}).get("item")
                         if items:
-                            payload = {"query": disease, "page": page, "size": size, "results": _normalize_kcd_items(items), "used_url": str(r.url), "param": list(p.keys())[0]}
+                            payload = {"query": disease, "results": _normalize_kcd_items(items),
+                                       "used_url": str(r.url), "params": {"diseaseType": p["diseaseType"], "medTp": p["medTp"]}}
                             if raw == 1:
                                 payload["raw"] = parsed
                             return payload
