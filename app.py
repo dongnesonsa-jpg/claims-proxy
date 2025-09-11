@@ -66,7 +66,7 @@ async def lawtext(id: str):
         return r.json()
 
 # ─────────────────────────────────────────────────────────
-# KCD(질병명/코드) — 공공데이터포털 API (XML/JSON 혼재 대응)
+# KCD(질병명/코드) — 공공데이터포털 API (XML/JSON 혼재 대응, HTTPS 실패시 HTTP 폴백)
 # ─────────────────────────────────────────────────────────
 import xmltodict
 import traceback
@@ -74,15 +74,21 @@ from fastapi import Query
 
 KCD_API_KEY = os.getenv("KCD_API_KEY", "")  # 반드시 Decoding(원문) 키 사용
 
-# 서비스 문서가 케이스마다 달라 후보 엔드포인트를 모두 시도
+# 먼저 HTTP를 시도(HTTPS에서 TLS 핸드셰이크가 깨지는 환경 회피)
 KCD_BASES = [
+    # HTTP 먼저
+    "http://apis.data.go.kr/B551182/diseaseInfoService/getDissNameCodeList",
+    "http://apis.data.go.kr/B551182/diseaseInfoService1/getDissNameCodeList",
+    "http://apis.data.go.kr/B551182/diseaseInfoService/getDissNameCdList",
+    "http://apis.data.go.kr/B551182/diseaseInfoService1/getDissNameCdList",
+
+    # 그래도 안 되면 HTTPS도 시도
     "https://apis.data.go.kr/B551182/diseaseInfoService/getDissNameCodeList",
     "https://apis.data.go.kr/B551182/diseaseInfoService1/getDissNameCodeList",
     "https://apis.data.go.kr/B551182/diseaseInfoService/getDissNameCdList",
     "https://apis.data.go.kr/B551182/diseaseInfoService1/getDissNameCdList",
 ]
 
-# 공통 헤더: 일부 공공 API는 UA/Accept 없으면 거부하거나 TLS 협상 실패를 일으킴
 KCD_COMMON_HEADERS = {
     "User-Agent": "claims-proxy/1.0",
     "Accept": "application/json, text/plain, */*",
@@ -117,13 +123,19 @@ def debug_kcd_env():
         "ends_with": trimmed[-5:],
     }
 
-# KCD 원문 디버그(첫 1500자만 노출) — httpx 옵션 강화 (TLS/리다이렉트/헤더)
+# KCD 원문 디버그(첫 1500자만 노출)
 @app.get("/kcd_debug")
 async def kcd_debug(
     disease: str = Query(..., description="질병명 예: 요추골절"),
     page: int = 1,
-    size: int = 10
+    size: int = 10,
+    _force_http: int = 0,   # 1로 주면 http만 강제 테스트
 ):
+    """
+    HTTPS가 TLS에서 깨지는 환경을 대비해:
+      - 기본은 HTTP 우선 → 실패 시 HTTPS도 시도
+      - _force_http=1 로 주면 HTTP 엔드포인트만 강제로 사용(디버깅용)
+    """
     try:
         params = {
             "serviceKey": KCD_API_KEY,   # Decoding 키
@@ -133,41 +145,54 @@ async def kcd_debug(
             "_type": "json",             # JSON 우선 요청
         }
         tried = []
+
+        # 선택적으로 http 전용 리스트 구성
+        bases = KCD_BASES
+        if _force_http == 1:
+            bases = [u for u in KCD_BASES if u.startswith("http://")]
+
         async with httpx.AsyncClient(
             timeout=25,
-            verify=True,
+            verify=False,                 # HTTPS에서 TLS 깨지는 환경 회피 (데이터 공개 API라 허용)
             follow_redirects=True,
             headers=KCD_COMMON_HEADERS,
         ) as cx:
-            for base in KCD_BASES:
-                r = await cx.get(base, params=params)
-                tried.append({
-                    "url": str(r.url),
-                    "status": r.status_code,
-                    "ct": r.headers.get("content-type"),
-                })
-                if r.status_code == 200:
-                    return {
-                        "ok": True,
-                        "chosen": {
-                            "url": str(r.url),
-                            "status": r.status_code,
-                            "ct": r.headers.get("content-type"),
-                        },
-                        "tried": tried,
-                        "text_first_1500": r.text[:1500],
-                    }
+            for base in bases:
+                try:
+                    r = await cx.get(base, params=params)
+                    tried.append({
+                        "url": str(r.url),
+                        "status": r.status_code,
+                        "ct": r.headers.get("content-type"),
+                    })
+                    if r.status_code == 200:
+                        return {
+                            "ok": True,
+                            "chosen": {
+                                "url": str(r.url),
+                                "status": r.status_code,
+                                "ct": r.headers.get("content-type"),
+                            },
+                            "tried": tried,
+                            "text_first_1500": r.text[:1500],
+                        }
+                except Exception as e:
+                    tried.append({
+                        "url": f"{base}?... (exception)",
+                        "error": str(e),
+                    })
         return {"ok": False, "error": "no_200_response", "tried": tried}
     except Exception:
         return {"ok": False, "error": "kcd_debug_exception", "trace": traceback.format_exc()}
 
-# KCD 정규화 응답 — httpx 옵션 강화 + JSON 우선, XML 보조
+# KCD 정규화 응답
 @app.get("/kcd")
 async def kcd_search(
     disease: str = Query(..., description="질병명칭 예: 요추골절, 추간판탈출증"),
     page: int = 1,
     size: int = 10,
-    raw: int = 0,   # raw=1 이면 원문도 포함 반환
+    raw: int = 0,          # raw=1 이면 원문도 포함 반환
+    _force_http: int = 0,  # 1로 주면 http만 강제 테스트
 ):
     params = {
         "serviceKey": KCD_API_KEY,
@@ -177,66 +202,76 @@ async def kcd_search(
         "_type": "json",
     }
     tried = []
+
+    bases = KCD_BASES
+    if _force_http == 1:
+        bases = [u for u in KCD_BASES if u.startswith("http://")]
+
     async with httpx.AsyncClient(
         timeout=25,
-        verify=True,
+        verify=False,                 # HTTPS TLS 문제 회피
         follow_redirects=True,
         headers=KCD_COMMON_HEADERS,
     ) as cx:
-        for base in KCD_BASES:
-            r = await cx.get(base, params=params)
-            tried.append({
-                "url": str(r.url),
-                "status": r.status_code,
-                "ct": r.headers.get("content-type"),
-            })
-            if r.status_code != 200:
-                continue
-
-            text = r.text
-
-            # 1) JSON 파싱
-            if "application/json" in (r.headers.get("content-type", "") or "") or _looks_like_json(text):
-                try:
-                    js = r.json()
-                    items = js.get("response", {}).get("body", {}).get("items", {}).get("item", [])
-                    results = _normalize_kcd_items(items)
-                    payload = {
-                        "query": disease,
-                        "page": page,
-                        "size": size,
-                        "results": results,
-                        "used": str(r.url),
-                    }
-                    if raw == 1:
-                        payload["raw"] = js
-                    return payload
-                except Exception:
-                    # JSON 구조가 다르면 XML 파싱으로 이어서 시도
-                    pass
-
-            # 2) XML 파싱
+        for base in bases:
             try:
-                parsed = xmltodict.parse(text)
-                body = (parsed.get("response") or {}).get("body") or {}
-                items = (body.get("items") or {}).get("item")
-                results = _normalize_kcd_items(items)
-                if results:
-                    payload = {
-                        "query": disease,
-                        "page": page,
-                        "size": size,
-                        "results": results,
-                        "used": str(r.url),
-                    }
-                    if raw == 1:
-                        payload["raw"] = parsed
-                    return payload
-            except Exception:
-                pass
+                r = await cx.get(base, params=params)
+                tried.append({
+                    "url": str(r.url),
+                    "status": r.status_code,
+                    "ct": r.headers.get("content-type"),
+                })
+                if r.status_code != 200:
+                    continue
+
+                text = r.text
+
+                # 1) JSON 파싱
+                if "application/json" in (r.headers.get("content-type", "") or "") or _looks_like_json(text):
+                    try:
+                        js = r.json()
+                        items = js.get("response", {}).get("body", {}).get("items", {}).get("item", [])
+                        results = _normalize_kcd_items(items)
+                        payload = {
+                            "query": disease,
+                            "page": page,
+                            "size": size,
+                            "results": results,
+                            "used": str(r.url),
+                        }
+                        if raw == 1:
+                            payload["raw"] = js
+                        return payload
+                    except Exception:
+                        pass
+
+                # 2) XML 파싱
+                try:
+                    parsed = xmltodict.parse(text)
+                    body = (parsed.get("response") or {}).get("body") or {}
+                    items = (body.get("items") or {}).get("item")
+                    results = _normalize_kcd_items(items)
+                    if results:
+                        payload = {
+                            "query": disease,
+                            "page": page,
+                            "size": size,
+                            "results": results,
+                            "used": str(r.url),
+                        }
+                        if raw == 1:
+                            payload["raw"] = parsed
+                        return payload
+                except Exception:
+                    pass
+            except Exception as e:
+                tried.append({
+                    "url": f"{base}?... (exception)",
+                    "error": str(e),
+                })
 
     return {
         "error": "kcd_fetch_failed",
         "hint": "serviceKey(Decoding)/엔드포인트/응답형식 확인 필요",
-        "tried": tried[:4],
+        "tried": tried[:8],
     }
